@@ -48,6 +48,15 @@ const HOLD = 240; // max bars held
 const COOL = 30; // cooldown bars after a stop-loss exit
 const TREND_SPAN = 120; // regime EMA span
 const VOL_REF = 0.0006; // reference 1-min mean |return| for the vol adaption
+const BE_RATCHET = 0.001; // after TP1, the stop ratchets to breakeven + 0.1%
+const HI_WINDOW = 120; // rolling-high window (bars) for the dip reference
+const VOL_WINDOW = 60; // bars kept in the mean-|return| vol window
+const ENTRY_START = 130; // first bar index that may enter (after warm-up)
+const ENTRY_END = 1439; // last bar index that may enter
+const DIP_MIN_MULT = 0.6; // vol-adapted dip clamp, lower bound (x DIP)
+const DIP_MAX_MULT = 2; // vol-adapted dip clamp, upper bound (x DIP)
+const TP1_QTY_NUM = 250n; // quarter-sell numerator (TP1_FRAC as a bigint ratio)
+const TP1_QTY_DEN = 1000n; // quarter-sell denominator
 
 interface Ema { span: number; warm: number[]; value: number | null; }
 
@@ -125,12 +134,12 @@ await runBars({
       const heldQtyNow = held?.qty ?? 0n;
       const cost = held?.cost ?? 0n;
       // Rolling 120-min high over bar highs, current bar included.
-      const src = highs.length > 120 ? highs.slice(-120) : highs;
+      const src = highs.length > HI_WINDOW ? highs.slice(-HI_WINDOW) : highs;
       let hi120 = -Infinity;
       for (const h of src) if (h > hi120) hi120 = h;
       if (lastClose !== null) {
         volWindow.push(Math.abs(c / lastClose - 1));
-        if (volWindow.length > 60) volWindow.shift();
+        if (volWindow.length > VOL_WINDOW) volWindow.shift();
       }
       lastClose = c;
 
@@ -141,7 +150,7 @@ await runBars({
         if (halfOut && ret > peakRet) peakRet = ret;
         const heldBars = entryBar >= 0 ? idx - entryBar : 0;
         // After the first take-profit, the stop ratchets to breakeven + 0.1%.
-        const effStop = halfOut ? Math.max(-STOP, 0.001) : -STOP;
+        const effStop = halfOut ? Math.max(-STOP, BE_RATCHET) : -STOP;
         let exitFrac = 0;
         if (ret <= effStop) { exitFrac = 1; if (!halfOut) stopPending = true; }
         else if (!halfOut && ret >= TP1) { exitFrac = TP1_FRAC; peakRet = ret; }
@@ -149,13 +158,13 @@ await runBars({
         else if (halfOut && peakRet > TP1 && ret <= peakRet - TRAIL) { exitFrac = 1; }
         else if (heldBars >= HOLD) { exitFrac = 1; }
         if (exitFrac > 0) {
-          const qty = exitFrac === 1 ? heldQtyNow : (heldQtyNow * 250n) / 1000n;
+          const qty = exitFrac === 1 ? heldQtyNow : (heldQtyNow * TP1_QTY_NUM) / TP1_QTY_DEN;
           return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
         }
       }
 
       // Entries, flat only, once the trend EMA is seeded.
-      if (heldQtyNow === 0n && idx >= 130 && idx < 1439 && idx > coolUntil) {
+      if (heldQtyNow === 0n && idx >= ENTRY_START && idx < ENTRY_END && idx > coolUntil) {
         const bull = trend.value !== null && slow.value !== null
           && c > trend.value && slow.value > trend.value;
         if (bull) {
@@ -163,7 +172,7 @@ await runBars({
             ? volWindow.reduce((a, x) => a + x, 0) / volWindow.length
             : VOL_REF;
           let dipEff = DIP * (1 + (vol / VOL_REF - 1));
-          dipEff = Math.max(DIP * 0.6, Math.min(DIP * 2, dipEff));
+          dipEff = Math.max(DIP * DIP_MIN_MULT, Math.min(DIP * DIP_MAX_MULT, dipEff));
           const dipDepth = hi120 > 0 ? (hi120 - c) / hi120 : 0;
           const bounced = closes.length >= 2 && c > closes[closes.length - 2]!;
           if (dipDepth >= dipEff && bounced && state.cash > 0n) {
